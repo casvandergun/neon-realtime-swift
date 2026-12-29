@@ -33,6 +33,8 @@ for try await update in await subscription.updates() {
 
 The subscription calls `loadQuery` while the stream is healthy to obtain a capability with a later expiry. Have your authenticated endpoint seal the same SQL and parameters on every request and return the fresh envelope. For HTTP errors, throw `NeonRealtimeSubscriptionError.sealHTTPStatus(statusCode)`. The client retries 408, 429, and 5xx while the current capability is valid. If the capability expires or Neon does not acknowledge renewal, the client reconnects and obtains a replacement snapshot.
 
+The subscription also reconnects after transport errors, including raw socket errors. It ends on errors that another attempt cannot fix, such as other HTTP statuses, a changed query, or an unknown error from `loadQuery`. To log why connections are lost, create the client with `RealtimeClient(url: url).onConnectionFailure { failure in ... }`. A nil `failure.retryDelay` means that the subscription has ended.
+
 A replacement snapshot starts a new row ID namespace. Call `await subscription.stop()` or cancel the consuming task to stop sync. The same handle can start again with the same query.
 
 ### Single connection attempt

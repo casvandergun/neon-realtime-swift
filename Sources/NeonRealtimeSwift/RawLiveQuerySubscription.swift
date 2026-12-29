@@ -13,6 +13,13 @@ public enum NeonRealtimeSubscriptionError: Error, Sendable, Equatable {
     case sealHTTPStatus(Int)
 }
 
+/// Why a logical subscription lost its connection, and whether it retries.
+public struct NeonRealtimeConnectionFailure: Sendable {
+    public let error: any Error
+    /// The wait before the next attempt. Nil when the subscription has ended.
+    public let retryDelay: Duration?
+}
+
 /// A logical raw subscription that survives recoverable connection failures.
 public actor RawLiveQuerySubscription {
     public enum State: Sendable, Equatable {
@@ -40,6 +47,7 @@ public actor RawLiveQuerySubscription {
 
     private let loadQuery: @Sendable () async throws -> SealedLiveQuery
     private let connect: OpenRealtimeConnection
+    private let onConnectionFailure: (@Sendable (NeonRealtimeConnectionFailure) -> Void)?
     private let sleepBeforeRetry: @Sendable (Duration) async throws -> Void
     private var run: Run?
     private var queryFingerprint: String?
@@ -47,18 +55,26 @@ public actor RawLiveQuerySubscription {
     init(
         loadQuery: @escaping @Sendable () async throws -> SealedLiveQuery,
         subscribe: @escaping @Sendable (SealedLiveQuery) -> AsyncThrowingStream<NeonRealtimeEvent, Error>,
+        onConnectionFailure: (@Sendable (NeonRealtimeConnectionFailure) -> Void)? = nil,
         sleepBeforeRetry: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
-        self.init(loadQuery: loadQuery, connect: { query, _ in subscribe(query) }, sleepBeforeRetry: sleepBeforeRetry)
+        self.init(
+            loadQuery: loadQuery,
+            connect: { query, _ in subscribe(query) },
+            onConnectionFailure: onConnectionFailure,
+            sleepBeforeRetry: sleepBeforeRetry
+        )
     }
 
     init(
         loadQuery: @escaping @Sendable () async throws -> SealedLiveQuery,
         connect: @escaping OpenRealtimeConnection,
+        onConnectionFailure: (@Sendable (NeonRealtimeConnectionFailure) -> Void)? = nil,
         sleepBeforeRetry: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.loadQuery = loadQuery
         self.connect = connect
+        self.onConnectionFailure = onConnectionFailure
         self.sleepBeforeRetry = sleepBeforeRetry
     }
 
@@ -116,7 +132,9 @@ public actor RawLiveQuerySubscription {
                 throw URLError(.networkConnectionLost)
             } catch {
                 guard !Task.isCancelled else { return }
-                guard let delay = Self.retryDelay(after: error, backoff: backoff) else {
+                let retryDelay = Self.retryDelay(after: error, backoff: backoff)
+                onConnectionFailure?(NeonRealtimeConnectionFailure(error: error, retryDelay: retryDelay))
+                guard let delay = retryDelay else {
                     finish(.failed, throwing: error)
                     return
                 }
@@ -157,6 +175,7 @@ public actor RawLiveQuerySubscription {
                 // A cached envelope cannot extend the current authorization.
                 retryDelay = backoff
             } catch {
+                try Task.checkCancellation()
                 guard let delay = Self.retryDelay(after: error, backoff: backoff) else { throw error }
                 retryDelay = delay
             }
@@ -185,6 +204,8 @@ public actor RawLiveQuerySubscription {
         run = nil
     }
 
+    /// Nil for an error that another attempt cannot fix. Callers check their own
+    /// cancellation first, so a cancellation seen here came from the transport.
     static func retryDelay(after error: Error, backoff: Duration) -> Duration? {
         switch error {
         case NeonRealtimeSubscriptionError.sealHTTPStatus(let status):
@@ -207,12 +228,17 @@ public actor RawLiveQuerySubscription {
             }
         case let error as URLError:
             switch error.code {
-            case .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
-                 .networkConnectionLost, .notConnectedToInternet: return backoff
-            default: return nil
+            case .badURL, .unsupportedURL, .userAuthenticationRequired, .userCancelledAuthentication,
+                 .appTransportSecurityRequiresSecureConnection: return nil
+            default: return backoff
             }
+        case is CancellationError:
+            return backoff
         default:
-            return nil
+            // A socket that the system closed, such as while an app is suspended,
+            // can fail with the raw transport error instead of a URLError.
+            let transportDomains = [NSPOSIXErrorDomain, NSOSStatusErrorDomain, "kCFErrorDomainCFNetwork"]
+            return transportDomains.contains((error as NSError).domain) ? backoff : nil
         }
     }
 }

@@ -1,6 +1,6 @@
 # NeonRealtimeSwift
 
-A Swift client for the [Neon Realtime v2 protocol](https://neon.com/docs/realtime/sdks/typescript). It streams snapshots, committed change batches, progress, and reset events for a sealed query. It supports iOS 16 and macOS 13 or later and uses Swift tools 6.0.
+A Swift client for the [Neon Realtime v4 protocol](https://neon.com/docs/realtime/sdks/typescript). It streams snapshots, committed change batches, progress, and reset events for a sealed query. It supports iOS 16 and macOS 13 or later and uses Swift tools 6.0.
 
 ## Installation
 
@@ -8,7 +8,7 @@ Add the package and link the `NeonRealtimeSwift` product to your target.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/casvandergun/neon-realtime-swift.git", from: "0.2.2")
+    .package(url: "https://github.com/casvandergun/neon-realtime-swift.git", from: "0.3.0")
 ]
 ```
 
@@ -41,6 +41,25 @@ The subscription also reconnects after transport errors, including common raw so
 
 A replacement snapshot starts a new row ID namespace. Call `await subscription.stop()` or cancel the consuming task to stop sync. The same handle can start again with the same query.
 
+### Partial refreshes
+
+When Neon cannot express a commit as row changes, it refreshes only the affected part of the result. The subscription stays `live` and the last complete result stays valid while the refresh is loading. The client then emits the refresh and the commits it covers as one `.changes` event. Apply it atomically, like any other batch.
+
+Commits that arrive during a refresh, and the progress that would confirm them, are held until their rows are complete. A transaction ID or visibility proof is therefore never emitted before the rows it covers.
+
+### Upgrading to 0.3
+
+The client offers only `neon.realtime.v4` and has no fallback to earlier versions. The public API is unchanged. Before you ship the upgrade, check that your endpoint selects v4. The check needs no credentials:
+
+```sh
+curl --http1.1 -sSi -m 5 "https://<your-realtime-endpoint>" \
+  -H "Connection: Upgrade" -H "Upgrade: websocket" \
+  -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==" \
+  -H "Sec-WebSocket-Protocol: neon.realtime.v4" | grep -i "^sec-websocket-protocol"
+```
+
+It prints `sec-websocket-protocol: neon.realtime.v4` when the endpoint supports this release. Against an endpoint that selects another version, or none, the subscription fails with `NeonRealtimeError.unexpectedSubprotocol` and does not retry.
+
 ### Single connection attempt
 
 Decode the sealed query from your authenticated backend and connect to the branch's Realtime WebSocket URL. Keep the signing secret on the backend.
@@ -65,7 +84,7 @@ for try await event in client.subscribe(to: query) {
 }
 ```
 
-Each call opens one WebSocket and requires the server to select `neon.realtime.v2` before sending the sealed capability. A snapshot includes column metadata, ordered raw rows, and any commits buffered during snapshot assembly. Install the snapshot and its buffered commits in order before marking the result ready. Apply later change batches atomically, and use transaction IDs and visibility evidence after saving the corresponding events. Row IDs are scoped to the current snapshot. Persist your own stable key from the query result.
+Each call opens one WebSocket and requires the server to select `neon.realtime.v4` before sending the sealed capability. A snapshot includes column metadata, ordered raw rows, and any commits buffered during snapshot assembly. Install the snapshot and its buffered commits in order before marking the result ready. Apply later change batches atomically, and use transaction IDs and visibility evidence after saving the corresponding events. Row IDs are scoped to the current snapshot. Persist your own stable key from the query result.
 
 The client sends a heartbeat after 20 seconds without a server frame and closes the connection with a timeout if another 10 seconds pass in silence. Cancel the consuming task to close the connection. On timeout, disconnect, or capability expiry, call `subscribe(to:)` again with a fresh sealed query.
 

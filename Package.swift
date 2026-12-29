@@ -15,7 +15,8 @@ let package = Package(
         .target(name: "NeonRealtimeSwift"),
         .testTarget(
             name: "NeonRealtimeSwiftTests",
-            dependencies: ["NeonRealtimeSwift"]
+            dependencies: ["NeonRealtimeSwift"],
+            resources: [.copy("Fixtures")]
         ),
     ]
 )

@@ -12,7 +12,7 @@ private let admission = """
     {"name":"payload","type_oid":17,"typmod":-1,"codec":"bytes"}]}
 """
 
-@Test func subscriptionSendsV2HandshakeAndBundlesBufferedCommitsWithSnapshot() async throws {
+@Test func subscriptionSendsV4HandshakeAndBundlesBufferedCommitsWithSnapshot() async throws {
     let socket = ScriptedWebSocket([
         #"{"type":"ping","token":"server-1"}"#,
         #"{"type":"ready"}"#,
@@ -103,8 +103,8 @@ private let admission = """
     #expect(warnings.withLock { $0 } == [["code": "SDK_UPDATE", "message": "Update this client."]])
 }
 
-@Test(arguments: [nil, "neon.realtime.v1"] as [String?])
-func subscriptionRequiresV2BeforeSendingTheCapability(selectedSubprotocol: String?) async throws {
+@Test(arguments: [nil, "neon.realtime.v2"] as [String?])
+func subscriptionRequiresV4BeforeSendingTheCapability(selectedSubprotocol: String?) async throws {
     let socket = ScriptedWebSocket([#"{"type":"ready"}"#], selectedSubprotocol: selectedSubprotocol)
     let client = RealtimeClient(url: try #require(URL(string: "wss://example.com/live"))) { _ in socket }
     let query = SealedLiveQuery(capability: "sealed", queryFingerprint: "fingerprint", expiresAt: 1)
@@ -552,7 +552,7 @@ private func apply(_ json: String, to state: inout NeonSubscriptionState) throws
 }
 
 private func baselineStart(epoch: Int = 1, attempt: Int = 1) -> String {
-    #"{"type":"baseline_sync_start","live_id":"7","epoch":"\#(epoch)","baseline_sync_attempt":"\#(attempt)","mvcc":\#(visibility)}"#
+    #"{"type":"baseline_sync_start","live_id":"7","epoch":"\#(epoch)","baseline_sync_attempt":"\#(attempt)","scope":{"kind":"all"},"mvcc":\#(visibility)}"#
 }
 
 private func baselineBatch(index: Int, attempt: Int = 1, rows: String) -> String {
@@ -589,7 +589,7 @@ private actor ScriptedWebSocket: NeonWebSocket {
     private let selectedSubprotocol: String?
     private(set) var sent: [String] = []
 
-    init(_ frames: [String], selectedSubprotocol: String? = "neon.realtime.v2") {
+    init(_ frames: [String], selectedSubprotocol: String? = "neon.realtime.v4") {
         self.frames = frames[...]
         self.selectedSubprotocol = selectedSubprotocol
     }
@@ -626,7 +626,7 @@ private struct WaitingWebSocket: NeonWebSocket {
         }
     }
 
-    func negotiatedSubprotocol() -> String? { "neon.realtime.v2" }
+    func negotiatedSubprotocol() -> String? { "neon.realtime.v4" }
 
     func send(_ text: String) async throws {
         let message = try JSONDecoder().decode([String: String].self, from: Data(text.utf8))

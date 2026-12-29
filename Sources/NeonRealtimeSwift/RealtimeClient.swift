@@ -1,6 +1,6 @@
 import Foundation
 
-private let neonRealtimeSubprotocol = "neon.realtime.v2"
+private let neonRealtimeSubprotocol = "neon.realtime.v4"
 
 public struct RealtimeClient: Sendable {
     /// Posts a connection-level compatibility warning on NotificationCenter.default.
@@ -182,7 +182,7 @@ public struct RealtimeClient: Sendable {
             do {
                 message = try decoder.decode(NeonServerMessage.self, from: Data(frame.utf8))
             } catch is DecodingError {
-                throw NeonRealtimeError.protocolViolation("Invalid Realtime v2 frame")
+                throw NeonRealtimeError.protocolViolation("Invalid Realtime v4 frame")
             }
 
             await activity.recordFrame()

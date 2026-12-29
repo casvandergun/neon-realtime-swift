@@ -101,7 +101,7 @@ npm ci --prefix LiveTests
 node LiveTests/run.mjs swift test --filter LiveEndpointTests
 ```
 
-GitHub Actions runs them on `main`, every night and on demand, using repository secrets with the same names. Without the secrets, the workflow skips the tests and shows a warning.
+GitHub Actions runs them on `main` and on demand, using repository secrets with the same names. Without the secrets, the workflow skips the tests and shows a warning.
 
 ## License
 

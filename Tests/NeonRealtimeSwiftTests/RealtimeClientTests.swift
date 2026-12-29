@@ -817,3 +817,39 @@ func stoppingDuringRenewalDoesNotReportOrRetryCancellation() async throws {
     #expect(await subscription.state == .stopped)
     #expect(loads.withLock { $0 } == 2)
 }
+
+@Test(.timeLimit(.minutes(1)))
+func acceptedRenewalRestoresTheLateRenewalAllowance() async throws {
+    let sockets = (0..<3).map { _ in WaitingWebSocket(initialFrames: renewalBaseline) }
+    let opens = OSAllocatedUnfairLock(initialState: 0)
+    let loads = OSAllocatedUnfairLock(initialState: 0)
+    let client = RealtimeClient(url: try #require(URL(string: "wss://example.com"))) { _ in
+        sockets[opens.withLock { $0 += 1; return min($0 - 1, 2) }]
+    }
+    // The first renewal request also fails once with a permanent-looking status.
+    let subscription = client.subscription {
+        let n = loads.withLock { $0 += 1; return $0 }
+        if n == 2 { throw NeonRealtimeSubscriptionError.sealHTTPStatus(401) }
+        return renewalQuery("query-\(n)", expiresIn: n == 1 ? 9_000 : 7_000)
+    }
+    var updates = await subscription.updates().makeAsyncIterator()
+    #expect(try await updates.next() == .stateChanged(.connecting))
+    for index in 0..<3 {
+        guard case .event(.snapshot) = try await updates.next() else {
+            Issue.record("Missing baseline \(index)")
+            break
+        }
+        #expect(try await updates.next() == .stateChanged(.live))
+        guard index < 2 else { break }
+        var sent = sockets[index].sentMessages.stream.makeAsyncIterator()
+        while let message = await sent.next(), message["type"] != "renew" {}
+        if index == 1 {
+            sockets[index].deliver(#"{"type":"renewed","live_id":"7"}"#)
+            while let message = await sent.next(), message["type"] != "renew" {}
+        }
+        sockets[index].deliver(protocolFailureFrame)
+        #expect(try await updates.next() == .stateChanged(.reconnecting))
+    }
+    #expect(opens.withLock { $0 } == 3)
+    await subscription.stop()
+}

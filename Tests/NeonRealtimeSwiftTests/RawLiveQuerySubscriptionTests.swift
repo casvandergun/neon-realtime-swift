@@ -21,7 +21,8 @@ struct RawLiveQuerySubscriptionTests {
                 return makeQuery(capability: "cap-\(attempt)")
             },
             subscribe: { query in query.capability == "cap-1" ? first.stream : second.stream },
-            sleepBeforeRetry: { delay in delays.withLock { $0.append(delay) } }
+            sleepBeforeRetry: { delay in delays.withLock { $0.append(delay) } },
+            random: { 0 }
         )
         let original = snapshot(xmax: 10)
         let replacement = snapshot(xmax: 20)
@@ -41,7 +42,7 @@ struct RawLiveQuerySubscriptionTests {
         second.continuation.yield(.snapshot(replacement))
         #expect(try await updates.next() == .event(.snapshot(replacement)))
         #expect(try await updates.next() == .stateChanged(.live))
-        #expect(delays.withLock { $0 } == [.milliseconds(4_500), .seconds(2)])
+        #expect(delays.withLock { $0 } == [.milliseconds(4_500), .milliseconds(500)])
         #expect(calls.withLock { $0 } == 3)
 
         await subscription.stop()
@@ -129,11 +130,10 @@ struct RawLiveQuerySubscriptionTests {
 
     @Test(arguments: [400, 401, 403, 404, 408, 429, 500, 503])
     func distinguishesTransientSealHTTPFailures(status: Int) {
-        let delay = RawLiveQuerySubscription.retryDelay(
-            after: NeonRealtimeSubscriptionError.sealHTTPStatus(status),
-            backoff: .seconds(1)
+        let recovery = RawLiveQuerySubscription.recovery(
+            from: NeonRealtimeSubscriptionError.sealHTTPStatus(status)
         )
-        #expect(delay == ([408, 429, 500, 503].contains(status) ? .seconds(1) : nil))
+        #expect(recovery == ([408, 429, 500, 503].contains(status) ? .backoff : nil))
     }
 
     @Test
@@ -146,7 +146,7 @@ struct RawLiveQuerySubscriptionTests {
             NSError(domain: "kCFErrorDomainCFNetwork", code: 2), CancellationError(),
         ]
         for error in retried {
-            #expect(RawLiveQuerySubscription.retryDelay(after: error, backoff: .seconds(1)) == .seconds(1), "\(error)")
+            #expect(RawLiveQuerySubscription.recovery(from: error) == .backoff, "\(error)")
         }
         let permanent: [any Error] = [
             URLError(.badURL), URLError(.userAuthenticationRequired), LoaderFailure(),
@@ -155,7 +155,7 @@ struct RawLiveQuerySubscriptionTests {
             NeonRealtimeSubscriptionError.queryFingerprintChanged, NeonRealtimeError.protocolViolation("Bad frame"),
         ]
         for error in permanent {
-            #expect(RawLiveQuerySubscription.retryDelay(after: error, backoff: .seconds(1)) == nil, "\(error)")
+            #expect(RawLiveQuerySubscription.recovery(from: error) == nil, "\(error)")
         }
     }
 
@@ -184,12 +184,14 @@ struct RawLiveQuerySubscriptionTests {
                     count += 1
                     return count
                 }
-                if attempt == 3 { throw NeonRealtimeSubscriptionError.sealHTTPStatus(403) }
-                return makeQuery(capability: "cap-\(attempt)")
+                // A signed-out request waits once the query has been sealed.
+                if attempt == 3 { throw NeonRealtimeSubscriptionError.sealHTTPStatus(401) }
+                return makeQuery(capability: "cap-\(attempt)", fingerprint: attempt == 4 ? "another-query" : "query")
             },
             subscribe: { query in query.capability == "cap-1" ? first.stream : second.stream },
             onConnectionFailure: { failure in failures.withLock { $0.append(failure) } },
-            sleepBeforeRetry: { _ in }
+            sleepBeforeRetry: { _ in },
+            random: { 0 }
         )
         let baseline = snapshot(xmax: 10)
         let replacement = snapshot(xmax: 20)
@@ -208,12 +210,65 @@ struct RawLiveQuerySubscriptionTests {
         second.continuation.finish(throwing: POSIXError(.ECONNABORTED))
         #expect(try await updates.next() == .stateChanged(.reconnecting))
         #expect(try await updates.next() == .stateChanged(.failed))
-        await #expect(throws: NeonRealtimeSubscriptionError.sealHTTPStatus(403)) {
+        await #expect(throws: NeonRealtimeSubscriptionError.queryFingerprintChanged) {
             _ = try await updates.next()
         }
         let reported = failures.withLock { $0 }
-        #expect(reported.map { ($0.error as? POSIXError)?.code } == [.ENOTCONN, .ECONNABORTED, nil])
-        #expect(reported.map(\.retryDelay) == [.seconds(1), .seconds(1), nil])
+        #expect(reported.map { ($0.error as? POSIXError)?.code } == [.ENOTCONN, .ECONNABORTED, nil, nil])
+        #expect(reported.map(\.retryDelay) == [.milliseconds(500), .seconds(1), .seconds(2), nil])
+    }
+
+    @Test
+    func retryNowEndsABackoffButNotAServerRetryTime() async throws {
+        let waits = AsyncStream<Duration>.makeStream()
+        let loads = OSAllocatedUnfairLock(initialState: 0)
+        let subscription = RawLiveQuerySubscription(
+            loadQuery: {
+                loads.withLock { $0 += 1 }
+                return makeQuery()
+            },
+            subscribe: { _ in
+                AsyncThrowingStream { continuation in
+                    let hinted = loads.withLock { $0 } == 2
+                    continuation.finish(throwing: hinted ? NeonRealtimeError.server(
+                        code: "backend_overloaded", message: "Busy", sqlState: nil, retryAfterMilliseconds: 40_000
+                    ) : URLError(.networkConnectionLost))
+                }
+            },
+            sleepBeforeRetry: { delay in
+                waits.continuation.yield(delay)
+                try await Task.sleep(for: .seconds(30))
+            },
+            random: { 0 }
+        )
+        let consumer = Task { for try await _ in await subscription.updates() {} }
+        var started = waits.stream.makeAsyncIterator()
+        #expect(await started.next() == .milliseconds(500))
+        await subscription.retryNow()
+        #expect(await started.next() == .seconds(40))
+        await subscription.retryNow()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(loads.withLock { $0 } == 2)
+        #expect(await subscription.state == .reconnecting)
+        await subscription.stop()
+        try await consumer.value
+    }
+
+    @Test
+    func backoffMatchesTheJavaScriptPolicy() {
+        var lowest = ReconnectBackoff { 0 }
+        let delays = (0..<8).map { _ in lowest.next(hint: nil) }
+        #expect(delays == [.milliseconds(500), .seconds(1), .seconds(2), .seconds(4),
+                           .seconds(8), .seconds(16), .seconds(30), .seconds(30)])
+        lowest.reset()
+        #expect(lowest.next(hint: nil) == .milliseconds(500))
+
+        var middle = ReconnectBackoff { 0.5 }
+        #expect(middle.next(hint: .seconds(4)) == .seconds(6))
+        #expect(middle.next(hint: .seconds(20)) == .seconds(25))
+        #expect(middle.next(hint: .seconds(40)) == .seconds(40))
+        #expect(middle.next(hint: .zero) == .milliseconds(150))
+        #expect(middle.next(hint: nil) == .milliseconds(750))
     }
 }
 

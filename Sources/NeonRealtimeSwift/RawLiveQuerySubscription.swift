@@ -47,6 +47,12 @@ public actor RawLiveQuerySubscription {
 
     public private(set) var state: State = .idle
 
+    enum Recovery: Equatable {
+        case backoff
+        /// The server set the earliest retry time.
+        case after(Duration)
+    }
+
     private struct Run {
         let id: UUID
         let continuation: AsyncThrowingStream<Update, Error>.Continuation
@@ -57,20 +63,26 @@ public actor RawLiveQuerySubscription {
     private let connect: OpenRealtimeConnection
     private let onConnectionFailure: (@Sendable (NeonRealtimeConnectionFailure) -> Void)?
     private let sleepBeforeRetry: @Sendable (Duration) async throws -> Void
+    private let random: @Sendable () -> Double
     private var run: Run?
+    private var retryWait: Task<Void, Error>?
+    private var skippedRetryWait = false
+    private var recoveredLateRenewal = false
     private var queryFingerprint: String?
 
     init(
         loadQuery: @escaping @Sendable () async throws -> SealedLiveQuery,
         subscribe: @escaping @Sendable (SealedLiveQuery) -> AsyncThrowingStream<NeonRealtimeEvent, Error>,
         onConnectionFailure: (@Sendable (NeonRealtimeConnectionFailure) -> Void)? = nil,
-        sleepBeforeRetry: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        sleepBeforeRetry: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        random: @escaping @Sendable () -> Double = { .random(in: 0..<1) }
     ) {
         self.init(
             loadQuery: loadQuery,
             connect: { query, _ in subscribe(query) },
             onConnectionFailure: onConnectionFailure,
-            sleepBeforeRetry: sleepBeforeRetry
+            sleepBeforeRetry: sleepBeforeRetry,
+            random: random
         )
     }
 
@@ -78,12 +90,14 @@ public actor RawLiveQuerySubscription {
         loadQuery: @escaping @Sendable () async throws -> SealedLiveQuery,
         connect: @escaping OpenRealtimeConnection,
         onConnectionFailure: (@Sendable (NeonRealtimeConnectionFailure) -> Void)? = nil,
-        sleepBeforeRetry: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        sleepBeforeRetry: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        random: @escaping @Sendable () -> Double = { .random(in: 0..<1) }
     ) {
         self.loadQuery = loadQuery
         self.connect = connect
         self.onConnectionFailure = onConnectionFailure
         self.sleepBeforeRetry = sleepBeforeRetry
+        self.random = random
     }
 
     /// Starts a single consumer stream. Lifecycle transitions and protocol events
@@ -112,6 +126,15 @@ public actor RawLiveQuerySubscription {
         finish(.stopped)
     }
 
+    /// Ends a pending reconnect wait and tries again now. Call it when the
+    /// network returns or the app enters the foreground. It does nothing while
+    /// connected, or while waiting out a retry time that the server set.
+    public func retryNow() {
+        guard let retryWait else { return }
+        skippedRetryWait = true
+        retryWait.cancel()
+    }
+
     private func stop(runID: UUID) {
         guard run?.id == runID else { return }
         stop()
@@ -123,9 +146,11 @@ public actor RawLiveQuerySubscription {
     }
 
     private func read() async {
-        var recoveredLateRenewal = false
-        var backoff = Duration.seconds(1)
+        recoveredLateRenewal = false
+        var hasLoaded = false
+        var backoff = ReconnectBackoff(random: random)
         while !Task.isCancelled {
+            var liveSince: ContinuousClock.Instant?
             do {
                 let query = try await loadCapability()
                 try Task.checkCancellation()
@@ -133,55 +158,94 @@ public actor RawLiveQuerySubscription {
                     throw NeonRealtimeSubscriptionError.queryFingerprintChanged
                 }
                 queryFingerprint = query.queryFingerprint
-                for try await event in connect(query, loadRenewal(after:)) {
+                hasLoaded = true
+                let events = connect(query) { [weak self] deadline in
+                    guard let self else { throw CancellationError() }
+                    // A later deadline means that Neon accepted a renewal here.
+                    if deadline.query.capability != query.capability { await self.renewalAccepted() }
+                    return try await self.loadRenewal(after: deadline)
+                }
+                for try await event in events {
                     try Task.checkCancellation()
                     run?.continuation.yield(.event(event))
                     if case .snapshot = event {
-                        backoff = .seconds(1)
+                        liveSince = .now
                         transition(to: .live)
                     } else if case .resetRequired = event {
+                        liveSince = nil
                         transition(to: .connecting)
                     }
                 }
                 throw URLError(.networkConnectionLost)
             } catch {
                 guard !Task.isCancelled else { return }
-                let retryDelay: Duration?
+                if let liveSince, liveSince.duration(to: .now) >= ReconnectBackoff.stability {
+                    backoff.reset()
+                }
+                let recovery: Recovery?
                 let failure: any Error
                 if let renewal = error as? RenewalProtocolFailure {
                     failure = renewal.underlying
-                    retryDelay = recoveredLateRenewal ? nil : backoff
+                    recovery = recoveredLateRenewal ? nil : .backoff
                     recoveredLateRenewal = true
+                } else if let loader = error as? LoaderFailure {
+                    failure = loader.underlying
+                    // Once the query has been sealed, a failed request is an
+                    // outage to wait out, as in the JavaScript SDK.
+                    recovery = hasLoaded ? .backoff : Self.recovery(from: error)
                 } else {
-                    failure = (error as? LoaderFailure)?.underlying ?? error
-                    retryDelay = Self.retryDelay(after: error, backoff: backoff)
+                    failure = error
+                    recovery = Self.recovery(from: error)
                 }
-                onConnectionFailure?(NeonRealtimeConnectionFailure(error: failure, retryDelay: retryDelay))
-                guard let delay = retryDelay else {
+                let delay: Duration? = switch recovery {
+                case .backoff: backoff.next(hint: nil)
+                case .after(let hint): backoff.next(hint: hint)
+                case nil: nil
+                }
+                onConnectionFailure?(NeonRealtimeConnectionFailure(error: failure, retryDelay: delay))
+                guard let recovery, let delay else {
                     finish(.failed, throwing: failure)
                     return
                 }
                 transition(to: .reconnecting)
                 do {
-                    try await sleepBeforeRetry(delay)
+                    if try await waitToRetry(delay, canSkip: recovery == .backoff) { backoff.reset() }
                 } catch {
                     if !Task.isCancelled { finish(.failed, throwing: error) }
                     return
                 }
-                backoff = min(backoff * 2, .seconds(15))
             }
         }
+    }
+
+    /// Returns whether `retryNow` cut the wait short.
+    private func waitToRetry(_ delay: Duration, canSkip: Bool) async throws -> Bool {
+        let sleep = sleepBeforeRetry
+        let wait = Task { try await sleep(delay) }
+        skippedRetryWait = false
+        if canSkip { retryWait = wait }
+        defer { retryWait = nil }
+        do {
+            try await withTaskCancellationHandler {
+                try await wait.value
+            } onCancel: {
+                wait.cancel()
+            }
+        } catch where skippedRetryWait && !Task.isCancelled {}
+        return skippedRetryWait
+    }
+
+    private func renewalAccepted() {
+        recoveredLateRenewal = false
     }
 
     private nonisolated func loadRenewal(after deadline: CapabilityDeadline) async throws -> CapabilityDeadline {
         let current = deadline.query
         try await Task.sleep(for: deadline.refreshDelay())
 
-        var backoff = Duration.seconds(1)
         while true {
             try Task.checkCancellation()
             guard deadline.safeWindow() > .zero else { throw URLError(.timedOut) }
-            let retryDelay: Duration
             do {
                 let replacement = try await loadCapability()
                 try Task.checkCancellation()
@@ -196,17 +260,15 @@ public actor RawLiveQuerySubscription {
                     return next
                 }
                 // A cached envelope cannot extend the current authorization.
-                retryDelay = backoff
-            } catch {
+            } catch is LoaderFailure {
+                // The stream stays valid until its capability expires, so no
+                // failed request ends it early.
                 try Task.checkCancellation()
-                guard let delay = Self.retryDelay(after: error, backoff: backoff) else { throw error }
-                retryDelay = delay
             }
 
             let remaining = deadline.safeWindow()
             guard remaining > .zero else { throw URLError(.timedOut) }
-            try await sleepBeforeRetry(min(retryDelay, remaining))
-            backoff = min(backoff * 2, .seconds(15))
+            try await sleepBeforeRetry(min(.seconds(1), remaining))
         }
     }
 
@@ -224,18 +286,18 @@ public actor RawLiveQuerySubscription {
 
     /// Nil for an error that another attempt cannot fix. Callers check their own
     /// cancellation first, so a cancellation seen here came from the transport.
-    static func retryDelay(after error: Error, backoff: Duration) -> Duration? {
+    static func recovery(from error: Error) -> Recovery? {
         if let loader = error as? LoaderFailure {
             switch loader.underlying {
             case is URLError, is NeonRealtimeSubscriptionError:
-                return retryDelay(after: loader.underlying, backoff: backoff)
+                return recovery(from: loader.underlying)
             default: return nil
             }
         }
         switch error {
         case NeonRealtimeSubscriptionError.sealHTTPStatus(let status):
             switch status {
-            case 408, 429, 500...599: return backoff
+            case 408, 429, 500...599: return .backoff
             default: return nil
             }
         case NeonRealtimeError.server(let code, _, _, let retryAfterMilliseconds):
@@ -245,9 +307,9 @@ public actor RawLiveQuerySubscription {
                  "internal_error", "resource_exhausted", "service_unavailable", "slow_consumer",
                  "upstream_cancelled":
                 if let retryAfterMilliseconds {
-                    return max(backoff, .milliseconds(Int64(retryAfterMilliseconds)))
+                    return .after(.milliseconds(Int64(retryAfterMilliseconds)))
                 }
-                return backoff
+                return .backoff
             default:
                 return nil
             }
@@ -257,10 +319,10 @@ public actor RawLiveQuerySubscription {
                  .appTransportSecurityRequiresSecureConnection, .serverCertificateHasBadDate,
                  .serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
                  .serverCertificateNotYetValid, .clientCertificateRejected, .clientCertificateRequired: return nil
-            default: return backoff
+            default: return .backoff
             }
         case is CancellationError:
-            return backoff
+            return .backoff
         default:
             // A socket that the system closed, such as while an app is suspended,
             // can fail with the raw transport error instead of a URLError.
@@ -270,14 +332,14 @@ public actor RawLiveQuerySubscription {
                 switch POSIXErrorCode(rawValue: Int32(clamping: raw.code)) {
                 case .ENOTCONN, .ECONNRESET, .ECONNABORTED, .ECONNREFUSED, .EPIPE, .ETIMEDOUT,
                      .ENETDOWN, .ENETRESET, .ENETUNREACH, .EHOSTDOWN, .EHOSTUNREACH, .EBADF,
-                     .ENOTSOCK, .EINTR, .EAGAIN, .ECANCELED: return backoff
+                     .ENOTSOCK, .EINTR, .EAGAIN, .ECANCELED: return .backoff
                 default: return nil
                 }
             case NSOSStatusErrorDomain:
                 // SecureTransport graceful, aborted and unannounced closes.
-                return [-9805, -9806, -9816].contains(raw.code) ? backoff : nil
+                return [-9805, -9806, -9816].contains(raw.code) ? .backoff : nil
             case "kCFErrorDomainCFNetwork":
-                return retryDelay(after: URLError(URLError.Code(rawValue: raw.code)), backoff: backoff)
+                return recovery(from: URLError(URLError.Code(rawValue: raw.code)))
             default: return nil
             }
         }

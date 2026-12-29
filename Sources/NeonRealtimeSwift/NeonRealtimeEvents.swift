@@ -6,15 +6,22 @@ public struct SealedLiveQuery: Codable, Sendable {
     public let queryFingerprint: String
     /// Unix time in milliseconds.
     public let expiresAt: Int64
+    /// Optional issuer timestamp in Unix milliseconds.
+    public let issuedAt: Int64?
 
     var hasValidCapability: Bool {
         !capability.isEmpty && capability.utf8.count <= 262_144
     }
 
     public init(capability: String, queryFingerprint: String, expiresAt: Int64) {
+        self.init(capability: capability, queryFingerprint: queryFingerprint, expiresAt: expiresAt, issuedAt: nil)
+    }
+
+    public init(capability: String, queryFingerprint: String, expiresAt: Int64, issuedAt: Int64?) {
         self.capability = capability
         self.queryFingerprint = queryFingerprint
         self.expiresAt = expiresAt
+        self.issuedAt = issuedAt
     }
 }
 

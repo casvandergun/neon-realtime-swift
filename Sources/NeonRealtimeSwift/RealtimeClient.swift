@@ -3,6 +3,10 @@ import Foundation
 private let neonRealtimeSubprotocol = "neon.realtime.v2"
 
 public struct RealtimeClient: Sendable {
+    /// Posts a connection-level compatibility warning on NotificationCenter.default.
+    /// The userInfo dictionary contains the server's "code" and "message" strings.
+    public static let compatibilityWarningNotification = Notification.Name("NeonRealtimeSwift.clientWarning")
+
     public let url: URL
     private let makeSocket: @Sendable (URL) -> any NeonWebSocket
     private let heartbeatIdle: Duration
@@ -19,7 +23,13 @@ public struct RealtimeClient: Sendable {
         heartbeatTimeout: Duration = .seconds(10),
         makeSocket: @escaping @Sendable (URL) -> any NeonWebSocket
     ) {
-        self.url = url
+        if url.scheme?.lowercased() == "https",
+           var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            components.scheme = "wss"
+            self.url = components.url ?? url
+        } else {
+            self.url = url
+        }
         self.heartbeatIdle = heartbeatIdle
         self.heartbeatTimeout = heartbeatTimeout
         self.makeSocket = makeSocket
@@ -66,9 +76,10 @@ public struct RealtimeClient: Sendable {
                 return
             }
 
+            let deadline = CapabilityDeadline(query)
             let socket = makeSocket(url)
             let task = Task {
-                await runSubscription(query, renewWith: loadRenewal, on: socket, into: continuation)
+                await runSubscription(deadline, renewWith: loadRenewal, on: socket, into: continuation)
             }
             continuation.onTermination = { _ in
                 task.cancel()
@@ -90,14 +101,14 @@ public struct RealtimeClient: Sendable {
     }
 
     private func runSubscription(
-        _ query: SealedLiveQuery,
+        _ deadline: CapabilityDeadline,
         renewWith loadRenewal: LoadRenewedQuery?,
         on socket: any NeonWebSocket,
         into continuation: AsyncThrowingStream<NeonRealtimeEvent, Error>.Continuation
     ) async {
         let activity = NeonSocketActivity()
         let outbound = AsyncStream<NeonClientMessage>.makeStream(bufferingPolicy: .bufferingOldest(2))
-        let renewal = loadRenewal.map { _ in NeonConnectionRenewal() }
+        let renewal = loadRenewal.map { _ in NeonConnectionRenewal(deadline) }
         await withThrowingTaskGroup(of: Void.self) { group in
             defer {
                 group.cancelAll()
@@ -106,13 +117,16 @@ public struct RealtimeClient: Sendable {
                 socket.close()
             }
             group.addTask {
-                try await Self.receive(query.capability, from: socket, into: continuation, activity: activity, renewal: renewal)
+                try await Self.receive(deadline.query.capability, from: socket, into: continuation, activity: activity, renewal: renewal)
             }
             group.addTask {
                 let encoder = JSONEncoder()
                 encoder.keyEncodingStrategy = .convertToSnakeCase
                 for await message in outbound.stream {
                     try Task.checkCancellation()
+                    if message.type == "renew" {
+                        try await renewal?.willSend()
+                    }
                     try await Self.send(message, through: socket, encoder: encoder)
                 }
             }
@@ -122,7 +136,6 @@ public struct RealtimeClient: Sendable {
             if let renewal, let loadRenewal {
                 group.addTask {
                     try await renewal.run(
-                        startingWith: query,
                         load: loadRenewal,
                         outbound: outbound.continuation,
                         acknowledgementTimeout: heartbeatTimeout
@@ -174,6 +187,12 @@ public struct RealtimeClient: Sendable {
 
             await activity.recordFrame()
             switch message {
+            case .warning(let code, let message):
+                NotificationCenter.default.post(
+                    name: Self.compatibilityWarningNotification,
+                    object: nil,
+                    userInfo: ["code": code, "message": message]
+                )
             case .ping(let token):
                 try await send(.pong(token: token), through: socket, encoder: encoder)
             case .ready where !ready:
@@ -182,6 +201,12 @@ public struct RealtimeClient: Sendable {
                 ready = true
                 await activity.enableProbes()
             case .failure(let failure) where !ready && failure.requestId == nil && failure.liveId == nil:
+                throw failure.error
+            case .failure(let failure) where failure.code == "protocol_error" &&
+                failure.requestId == nil && failure.liveId == nil:
+                if await renewal?.awaitingReply == true {
+                    throw RenewalProtocolFailure(underlying: failure.error)
+                }
                 throw failure.error
             case .renewed(let liveID) where ready && renewal != nil:
                 try await renewal?.acknowledge(liveID)
@@ -241,6 +266,19 @@ private actor NeonConnectionRenewal {
     private var liveID: NeonWireID?
     private var pendingAcknowledgement: AsyncThrowingStream<Void, Error>.Continuation?
 
+    private var current: CapabilityDeadline
+    private(set) var awaitingReply = false
+
+    init(_ deadline: CapabilityDeadline) {
+        current = deadline
+    }
+
+    func willSend() throws {
+        // A queued frame may have waited behind a stalled ping or app suspension.
+        guard current.safeWindow() > .zero else { throw URLError(.timedOut) }
+        awaitingReply = true
+    }
+
     func admit(_ id: NeonWireID) {
         liveID = id
         admission.continuation.yield(())
@@ -248,16 +286,16 @@ private actor NeonConnectionRenewal {
     }
 
     func acknowledge(_ id: NeonWireID) throws {
-        guard liveID == id, let pendingAcknowledgement else {
+        guard awaitingReply, liveID == id, let pendingAcknowledgement else {
             throw NeonRealtimeError.protocolViolation("Unexpected renewal acknowledgement")
         }
+        awaitingReply = false
         self.pendingAcknowledgement = nil
         pendingAcknowledgement.yield(())
         pendingAcknowledgement.finish()
     }
 
     func run(
-        startingWith query: SealedLiveQuery,
         load: LoadRenewedQuery,
         outbound: AsyncStream<NeonClientMessage>.Continuation,
         acknowledgementTimeout: Duration
@@ -265,7 +303,6 @@ private actor NeonConnectionRenewal {
         var admissions = admission.stream.makeAsyncIterator()
         guard await admissions.next() != nil, let liveID else { throw CancellationError() }
 
-        var current = query
         while true {
             let replacement = try await load(current)
             try Task.checkCancellation()
@@ -278,7 +315,7 @@ private actor NeonConnectionRenewal {
                 } catch is CancellationError {}
             }
             defer { deadline.cancel() }
-            guard case .enqueued = outbound.yield(.renew(liveID: liveID, authorization: replacement.capability)) else {
+            guard case .enqueued = outbound.yield(.renew(liveID: liveID, authorization: replacement.query.capability)) else {
                 try Task.checkCancellation()
                 throw URLError(.timedOut)
             }

@@ -1,10 +1,18 @@
 import Foundation
 
-typealias LoadRenewedQuery = @Sendable (SealedLiveQuery) async throws -> SealedLiveQuery
+typealias LoadRenewedQuery = @Sendable (CapabilityDeadline) async throws -> CapabilityDeadline
 typealias OpenRealtimeConnection = @Sendable (
     SealedLiveQuery,
     @escaping LoadRenewedQuery
 ) -> AsyncThrowingStream<NeonRealtimeEvent, Error>
+
+struct RenewalProtocolFailure: Error {
+    let underlying: NeonRealtimeError
+}
+
+private struct LoaderFailure: Error {
+    let underlying: any Error
+}
 
 public enum NeonRealtimeSubscriptionError: Error, Sendable, Equatable {
     case alreadyActive
@@ -109,11 +117,17 @@ public actor RawLiveQuerySubscription {
         stop()
     }
 
+    private nonisolated func loadCapability() async throws -> SealedLiveQuery {
+        do { return try await loadQuery() }
+        catch { throw LoaderFailure(underlying: error) }
+    }
+
     private func read() async {
+        var recoveredLateRenewal = false
         var backoff = Duration.seconds(1)
         while !Task.isCancelled {
             do {
-                let query = try await loadQuery()
+                let query = try await loadCapability()
                 try Task.checkCancellation()
                 guard queryFingerprint == nil || queryFingerprint == query.queryFingerprint else {
                     throw NeonRealtimeSubscriptionError.queryFingerprintChanged
@@ -132,10 +146,19 @@ public actor RawLiveQuerySubscription {
                 throw URLError(.networkConnectionLost)
             } catch {
                 guard !Task.isCancelled else { return }
-                let retryDelay = Self.retryDelay(after: error, backoff: backoff)
-                onConnectionFailure?(NeonRealtimeConnectionFailure(error: error, retryDelay: retryDelay))
+                let retryDelay: Duration?
+                let failure: any Error
+                if let renewal = error as? RenewalProtocolFailure {
+                    failure = renewal.underlying
+                    retryDelay = recoveredLateRenewal ? nil : backoff
+                    recoveredLateRenewal = true
+                } else {
+                    failure = (error as? LoaderFailure)?.underlying ?? error
+                    retryDelay = Self.retryDelay(after: error, backoff: backoff)
+                }
+                onConnectionFailure?(NeonRealtimeConnectionFailure(error: failure, retryDelay: retryDelay))
                 guard let delay = retryDelay else {
-                    finish(.failed, throwing: error)
+                    finish(.failed, throwing: failure)
                     return
                 }
                 transition(to: .reconnecting)
@@ -150,27 +173,27 @@ public actor RawLiveQuerySubscription {
         }
     }
 
-    private nonisolated func loadRenewal(after current: SealedLiveQuery) async throws -> SealedLiveQuery {
-        let remaining = max(.zero, timeUntilExpiry(of: current))
-        // Keep a lead time for the HTTP request and acknowledgement. For a
-        // short-lived query, wait for half its remaining lifetime instead.
-        try await Task.sleep(for: remaining - min(.seconds(10), remaining / 2))
+    private nonisolated func loadRenewal(after deadline: CapabilityDeadline) async throws -> CapabilityDeadline {
+        let current = deadline.query
+        try await Task.sleep(for: deadline.refreshDelay())
 
         var backoff = Duration.seconds(1)
         while true {
             try Task.checkCancellation()
+            guard deadline.safeWindow() > .zero else { throw URLError(.timedOut) }
             let retryDelay: Duration
             do {
-                let replacement = try await loadQuery()
+                let replacement = try await loadCapability()
                 try Task.checkCancellation()
                 guard replacement.queryFingerprint == current.queryFingerprint else {
                     throw NeonRealtimeSubscriptionError.queryFingerprintChanged
                 }
                 guard replacement.hasValidCapability else { throw NeonRealtimeError.invalidSealedQuery }
+                let next = CapabilityDeadline(replacement)
                 if replacement.capability != current.capability,
                    replacement.expiresAt > current.expiresAt,
-                   timeUntilExpiry(of: replacement) > .zero {
-                    return replacement
+                   next.safeWindow() > .zero {
+                    return next
                 }
                 // A cached envelope cannot extend the current authorization.
                 retryDelay = backoff
@@ -180,16 +203,11 @@ public actor RawLiveQuerySubscription {
                 retryDelay = delay
             }
 
-            let remaining = timeUntilExpiry(of: current)
+            let remaining = deadline.safeWindow()
             guard remaining > .zero else { throw URLError(.timedOut) }
             try await sleepBeforeRetry(min(retryDelay, remaining))
-            guard timeUntilExpiry(of: current) > .zero else { throw URLError(.timedOut) }
             backoff = min(backoff * 2, .seconds(15))
         }
-    }
-
-    private nonisolated func timeUntilExpiry(of query: SealedLiveQuery) -> Duration {
-        .seconds(Double(query.expiresAt) / 1_000 - Date.now.timeIntervalSince1970)
     }
 
     private func transition(to state: State) {
@@ -207,6 +225,13 @@ public actor RawLiveQuerySubscription {
     /// Nil for an error that another attempt cannot fix. Callers check their own
     /// cancellation first, so a cancellation seen here came from the transport.
     static func retryDelay(after error: Error, backoff: Duration) -> Duration? {
+        if let loader = error as? LoaderFailure {
+            switch loader.underlying {
+            case is URLError, is NeonRealtimeSubscriptionError:
+                return retryDelay(after: loader.underlying, backoff: backoff)
+            default: return nil
+            }
+        }
         switch error {
         case NeonRealtimeSubscriptionError.sealHTTPStatus(let status):
             switch status {
@@ -229,7 +254,9 @@ public actor RawLiveQuerySubscription {
         case let error as URLError:
             switch error.code {
             case .badURL, .unsupportedURL, .userAuthenticationRequired, .userCancelledAuthentication,
-                 .appTransportSecurityRequiresSecureConnection: return nil
+                 .appTransportSecurityRequiresSecureConnection, .serverCertificateHasBadDate,
+                 .serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
+                 .serverCertificateNotYetValid, .clientCertificateRejected, .clientCertificateRequired: return nil
             default: return backoff
             }
         case is CancellationError:
@@ -237,8 +264,22 @@ public actor RawLiveQuerySubscription {
         default:
             // A socket that the system closed, such as while an app is suspended,
             // can fail with the raw transport error instead of a URLError.
-            let transportDomains = [NSPOSIXErrorDomain, NSOSStatusErrorDomain, "kCFErrorDomainCFNetwork"]
-            return transportDomains.contains((error as NSError).domain) ? backoff : nil
+            let raw = error as NSError
+            switch raw.domain {
+            case NSPOSIXErrorDomain:
+                switch POSIXErrorCode(rawValue: Int32(clamping: raw.code)) {
+                case .ENOTCONN, .ECONNRESET, .ECONNABORTED, .ECONNREFUSED, .EPIPE, .ETIMEDOUT,
+                     .ENETDOWN, .ENETRESET, .ENETUNREACH, .EHOSTDOWN, .EHOSTUNREACH, .EBADF,
+                     .ENOTSOCK, .EINTR, .EAGAIN, .ECANCELED: return backoff
+                default: return nil
+                }
+            case NSOSStatusErrorDomain:
+                // SecureTransport graceful, aborted and unannounced closes.
+                return [-9805, -9806, -9816].contains(raw.code) ? backoff : nil
+            case "kCFErrorDomainCFNetwork":
+                return retryDelay(after: URLError(URLError.Code(rawValue: raw.code)), backoff: backoff)
+            default: return nil
+            }
         }
     }
 }

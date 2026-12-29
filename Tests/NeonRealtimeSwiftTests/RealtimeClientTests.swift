@@ -76,6 +76,33 @@ private let admission = """
     ])
 }
 
+@Test func reportsCompatibilityWarningsAndContinuesToSubscribe() async throws {
+    let socket = ScriptedWebSocket([
+        #"{"type":"client_warning","code":"SDK_UPDATE","message":"Update this client."}"#,
+        #"{"type":"ready"}"#,
+        admission,
+        baselineStart(),
+        baselineEnd(count: 0),
+    ])
+    let client = RealtimeClient(url: try #require(URL(string: "wss://example.com/live"))) { _ in socket }
+    let warnings = OSAllocatedUnfairLock(initialState: [[String: String]]())
+    let observer = NotificationCenter.default.addObserver(
+        forName: RealtimeClient.compatibilityWarningNotification, object: nil, queue: nil
+    ) { notification in
+        let warning = notification.userInfo as? [String: String] ?? [:]
+        warnings.withLock { $0.append(warning) }
+    }
+    defer { NotificationCenter.default.removeObserver(observer) }
+
+    let query = SealedLiveQuery(capability: "sealed", queryFingerprint: "fingerprint", expiresAt: 1)
+    var events = client.subscribe(to: query).makeAsyncIterator()
+    guard case .snapshot = try await events.next() else {
+        Issue.record("Expected a snapshot after the compatibility warning")
+        return
+    }
+    #expect(warnings.withLock { $0 } == [["code": "SDK_UPDATE", "message": "Update this client."]])
+}
+
 @Test(arguments: [nil, "neon.realtime.v1"] as [String?])
 func subscriptionRequiresV2BeforeSendingTheCapability(selectedSubprotocol: String?) async throws {
     let socket = ScriptedWebSocket([#"{"type":"ready"}"#], selectedSubprotocol: selectedSubprotocol)
@@ -306,8 +333,8 @@ func twoRenewalsKeepTheSocketAndRowIDsAndContinueTheChangeSequence() async throw
         loads.withLock { count in
             count += 1
             switch count {
-            case 1: return renewalQuery("initial", expiresIn: 500)
-            case 2: return renewalQuery("replacement", expiresIn: 1_200)
+            case 1: return renewalQuery("initial", expiresIn: 5_800)
+            case 2: return renewalQuery("replacement", expiresIn: 6_200)
             default: return renewalQuery("second-replacement", expiresIn: 60_000)
             }
         }
@@ -377,7 +404,7 @@ func renewalRetriesATransientSealFailureWhileChangesKeepArriving() async throws 
         }
         switch attempt {
         case 1:
-            return renewalQuery("initial", expiresIn: 8_000)
+            return renewalQuery("initial", expiresIn: 10_000)
         case 2:
             failedSeal.continuation.finish()
             throw NeonRealtimeSubscriptionError.sealHTTPStatus(503)
@@ -433,7 +460,7 @@ func renewalRejectsAnAcknowledgementForADifferentSubscription() async throws {
         loads.withLock { count in
             count += 1
             return count == 1
-                ? renewalQuery("initial", expiresIn: 500)
+                ? renewalQuery("initial", expiresIn: 5_800)
                 : renewalQuery("replacement", expiresIn: 60_000)
         }
     }
@@ -466,7 +493,7 @@ func renewalTimeoutReconnectsEvenWhileTheSocketIsStillReceiving() async throws {
     let subscription = client.subscription {
         loads.withLock { count in
             count += 1
-            return renewalQuery("query-\(count)", expiresIn: count == 1 ? 500 : 60_000)
+            return renewalQuery("query-\(count)", expiresIn: count == 1 ? 5_800 : 60_000)
         }
     }
     var updates = await subscription.updates().makeAsyncIterator()
@@ -590,7 +617,10 @@ private struct WaitingWebSocket: NeonWebSocket {
     let sentMessages = AsyncStream<[String: String]>.makeStream()
     private let frames = AsyncStream<String>.makeStream()
 
-    init(initialFrames: [String] = []) {
+    private let stallPing: Bool
+
+    init(initialFrames: [String] = [], stallPing: Bool = false) {
+        self.stallPing = stallPing
         for frame in initialFrames {
             frames.continuation.yield(frame)
         }
@@ -598,11 +628,12 @@ private struct WaitingWebSocket: NeonWebSocket {
 
     func negotiatedSubprotocol() -> String? { "neon.realtime.v2" }
 
-    func send(_ text: String) throws {
+    func send(_ text: String) async throws {
         let message = try JSONDecoder().decode([String: String].self, from: Data(text.utf8))
         sentMessages.continuation.yield(message)
         if message["type"] == "ping", let token = message["token"] {
             probes.continuation.yield(token)
+            if stallPing { try await Task.sleep(for: .seconds(30)) }
         }
     }
 
@@ -628,4 +659,161 @@ private struct WaitingWebSocket: NeonWebSocket {
         closed.continuation.yield(())
         closed.continuation.finish()
     }
+}
+
+@Test func renewalTimingUsesTheEarliestDeadline() throws {
+    let now = ContinuousClock.now
+    let wall = Date(timeIntervalSince1970: 100)
+    let query = SealedLiveQuery(capability: "first", queryFingerprint: "q", expiresAt: 160_000, issuedAt: 100_000)
+    let deadline = CapabilityDeadline(query, wall: wall, now: now)
+    #expect(deadline.refreshDelay(wall: wall, now: now) == .seconds(40))
+    #expect(deadline.safeWindow(wall: wall.addingTimeInterval(-60), now: now + .seconds(55)) == .zero)
+    #expect(deadline.safeWindow(wall: wall.addingTimeInterval(56), now: now) < .zero)
+    let behind = wall.addingTimeInterval(-30)
+    let skewed = CapabilityDeadline(query, wall: behind, now: now)
+    #expect(skewed.remaining(wall: behind, now: now) == .seconds(60))
+    let old = try JSONDecoder().decode(SealedLiveQuery.self, from: Data(
+        #"{"capability":"old","queryFingerprint":"q","expiresAt":160000}"#.utf8
+    ))
+    #expect(old.issuedAt == nil)
+    #expect(CapabilityDeadline(old, wall: wall, now: now).refreshDelay(wall: wall, now: now) == .seconds(40))
+}
+
+@Test func httpsEndpointPreservesAuthorityAndEscapedPath() throws {
+    let url = try #require(URL(string: "https://example.com:8443/a%2Fb?key=1%202"))
+    #expect(RealtimeClient(url: url).url.absoluteString == "wss://example.com:8443/a%2Fb?key=1%202")
+}
+
+@Test(.timeLimit(.minutes(1)))
+func delayedLoaderCannotRenewAnUnsafeLiveID() async throws {
+    let socket = WaitingWebSocket(initialFrames: renewalBaseline)
+    let loads = OSAllocatedUnfairLock(initialState: 0)
+    let client = RealtimeClient(url: try #require(URL(string: "wss://example.com"))) { _ in socket }
+    let subscription = client.subscription {
+        let n = loads.withLock { $0 += 1; return $0 }
+        if n == 1 { return renewalQuery("first", expiresIn: 5_800) }
+        try await Task.sleep(for: .seconds(1))
+        return renewalQuery("replacement", expiresIn: 60_000)
+    }
+    var updates = await subscription.updates().makeAsyncIterator()
+    while let update = try await updates.next(), update != .stateChanged(.reconnecting) {}
+    await subscription.stop()
+    var sent: [String] = []
+    for await message in socket.sentMessages.stream { sent.append(message["type"] ?? "") }
+    #expect(sent == ["client_info", "subscribe"])
+    #expect(loads.withLock { $0 } == 2)
+}
+
+private let protocolFailureFrame = #"{"type":"connection_error","code":"protocol_error","message":"unknown ID"}"#
+
+@Test(.timeLimit(.minutes(1)))
+func protocolErrorOnlyRecoversOnceDuringUnansweredRenewal() async throws {
+    let sockets = [WaitingWebSocket(initialFrames: renewalBaseline), WaitingWebSocket(initialFrames: renewalBaseline)]
+    let opens = OSAllocatedUnfairLock(initialState: 0)
+    let loads = OSAllocatedUnfairLock(initialState: 0)
+    let client = RealtimeClient(url: try #require(URL(string: "wss://example.com"))) { _ in
+        sockets[opens.withLock { $0 += 1; return min($0 - 1, 1) }]
+    }
+    let subscription = client.subscription {
+        let n = loads.withLock { $0 += 1; return $0 }
+        return renewalQuery("query-\(n)", expiresIn: n.isMultiple(of: 2) ? 60_000 : 5_800)
+    }
+    var updates = await subscription.updates().makeAsyncIterator()
+    #expect(try await updates.next() == .stateChanged(.connecting))
+    for (index, socket) in sockets.enumerated() {
+        guard case .event(.snapshot) = try await updates.next() else {
+            Issue.record("Missing replacement baseline")
+            await subscription.stop()
+            return
+        }
+        #expect(try await updates.next() == .stateChanged(.live))
+        var sent = socket.sentMessages.stream.makeAsyncIterator()
+        while let message = await sent.next(), message["type"] != "renew" {}
+        socket.deliver(protocolFailureFrame)
+        #expect(try await updates.next() == .stateChanged(index == 0 ? .reconnecting : .failed))
+    }
+    await #expect(throws: NeonRealtimeError.server(code: "protocol_error", message: "unknown ID",
+                                                   sqlState: nil, retryAfterMilliseconds: nil)) {
+        _ = try await updates.next()
+    }
+    #expect(opens.withLock { $0 } == 2)
+}
+
+@Test(.timeLimit(.minutes(1)))
+func protocolErrorAfterAcknowledgementIsTerminal() async throws {
+    let socket = WaitingWebSocket(initialFrames: renewalBaseline)
+    let loads = OSAllocatedUnfairLock(initialState: 0)
+    let client = RealtimeClient(url: try #require(URL(string: "wss://example.com"))) { _ in socket }
+    let subscription = client.subscription {
+        let n = loads.withLock { $0 += 1; return $0 }
+        return renewalQuery("query-\(n)", expiresIn: n == 1 ? 5_800 : 60_000)
+    }
+    var updates = await subscription.updates().makeAsyncIterator()
+    var sent = socket.sentMessages.stream.makeAsyncIterator()
+    while let message = await sent.next(), message["type"] != "renew" {}
+    socket.deliver(#"{"type":"renewed","live_id":"7"}"#)
+    socket.deliver(protocolFailureFrame)
+    await #expect(throws: NeonRealtimeError.server(code: "protocol_error", message: "unknown ID",
+                                                   sqlState: nil, retryAfterMilliseconds: nil)) {
+        while try await updates.next() != nil {}
+    }
+    #expect(await subscription.state == .failed)
+}
+
+@Test(.timeLimit(.minutes(1)))
+func stalledPingCannotBlockReconnection() async throws {
+    let first = WaitingWebSocket(initialFrames: renewalBaseline, stallPing: true)
+    let second = WaitingWebSocket(initialFrames: renewalBaseline)
+    let opens = OSAllocatedUnfairLock(initialState: 0)
+    let client = RealtimeClient(
+        url: try #require(URL(string: "wss://example.com")),
+        heartbeatIdle: .milliseconds(50), heartbeatTimeout: .milliseconds(100)
+    ) { _ in
+        opens.withLock { $0 += 1; return $0 == 1 ? first : second }
+    }
+    let subscription = client.subscription { renewalQuery("query", expiresIn: 60_000) }
+    var updates = await subscription.updates().makeAsyncIterator()
+    #expect(try await updates.next() == .stateChanged(.connecting))
+    _ = try await updates.next()
+    #expect(try await updates.next() == .stateChanged(.live))
+    var probes = first.probes.stream.makeAsyncIterator()
+    #expect(await probes.next() != nil)
+    #expect(try await updates.next() == .stateChanged(.reconnecting))
+    var closed = first.closed.stream.makeAsyncIterator()
+    #expect(await closed.next() != nil)
+    guard case .event(.snapshot) = try await updates.next() else {
+        Issue.record("Missing replacement baseline")
+        await subscription.stop()
+        return
+    }
+    #expect(try await updates.next() == .stateChanged(.live))
+    await subscription.stop()
+}
+
+@Test(.timeLimit(.minutes(1)))
+func stoppingDuringRenewalDoesNotReportOrRetryCancellation() async throws {
+    let socket = WaitingWebSocket(initialFrames: renewalBaseline)
+    let loads = OSAllocatedUnfairLock(initialState: 0)
+    let started = AsyncStream<Void>.makeStream()
+    let cancelled = AsyncStream<Void>.makeStream()
+    let client = RealtimeClient(url: try #require(URL(string: "wss://example.com"))) { _ in socket }
+        .onConnectionFailure { _ in Issue.record("Explicit stop is not a connection failure") }
+    let subscription = client.subscription {
+        let n = loads.withLock { $0 += 1; return $0 }
+        if n == 1 { return renewalQuery("first", expiresIn: 5_800) }
+        started.continuation.finish()
+        defer { cancelled.continuation.finish() }
+        try await Task.sleep(for: .seconds(30))
+        throw CancellationError()
+    }
+    var updates = await subscription.updates().makeAsyncIterator()
+    for await _ in started.stream {}
+    await subscription.stop()
+    for await _ in cancelled.stream {}
+    while let update = try await updates.next() {
+        #expect(update != .stateChanged(.reconnecting))
+        #expect(update != .stateChanged(.failed))
+    }
+    #expect(await subscription.state == .stopped)
+    #expect(loads.withLock { $0 } == 2)
 }

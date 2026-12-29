@@ -8,11 +8,13 @@ Add the package and link the `NeonRealtimeSwift` product to your target.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/casvandergun/neon-realtime-swift.git", from: "0.2.1")
+    .package(url: "https://github.com/casvandergun/neon-realtime-swift.git", from: "0.2.2")
 ]
 ```
 
 ## Subscribing
+
+Pass a `wss://` or `https://` endpoint to the client. HTTPS URLs are opened over WSS, preserving the path and query. Plain `ws://` is limited to loopback hosts.
 
 A `RealtimeClient` creates a `RawLiveQuerySubscription` for a `SealedLiveQuery`. The subscription keeps streaming across recoverable disconnects. Its loader supplies a fresh capability for the same SQL and parameters on connection attempts and before expiry. Successful renewal keeps the active WebSocket and row IDs. Change batches continue without a replacement snapshot.
 
@@ -33,7 +35,9 @@ for try await update in await subscription.updates() {
 
 The subscription calls `loadQuery` while the stream is healthy to obtain a capability with a later expiry. Have your authenticated endpoint seal the same SQL and parameters on every request and return the fresh envelope. For HTTP errors, throw `NeonRealtimeSubscriptionError.sealHTTPStatus(statusCode)`. The client retries 408, 429, and 5xx while the current capability is valid. If the capability expires or Neon does not acknowledge renewal, the client reconnects and obtains a replacement snapshot.
 
-The subscription also reconnects after transport errors, including raw socket errors. It ends on errors that another attempt cannot fix, such as other HTTP statuses, a changed query, or an unknown error from `loadQuery`. To log why connections are lost, create the client with `RealtimeClient(url: url).onConnectionFailure { failure in ... }`. A nil `failure.retryDelay` means that the subscription has ended.
+For a fresh 60-second capability, renewal starts about 20 seconds before expiry. Include the optional `issuedAt` timestamp alongside `expiresAt` (both Unix milliseconds) to limit the effect of a slow device clock. If the current capability has five seconds or less left when a renewal would be sent, the client reconnects for a replacement snapshot. A server `protocol_error` during an unanswered renewal allows one reconnect per subscription run. Other protocol errors end the stream.
+
+The subscription also reconnects after transport errors, including common raw socket disconnects. It ends on errors that another attempt cannot fix, such as certificate trust failures, other HTTP statuses, a changed query, or an unknown error from `loadQuery`. To log why connections are lost, create the client with `RealtimeClient(url: url).onConnectionFailure { failure in ... }`. A nil `failure.retryDelay` means that the subscription has ended.
 
 A replacement snapshot starts a new row ID namespace. Call `await subscription.stop()` or cancel the consuming task to stop sync. The same handle can start again with the same query.
 

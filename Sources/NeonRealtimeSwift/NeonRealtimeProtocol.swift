@@ -41,7 +41,7 @@ enum NeonServerMessage: Decodable {
     case reset(Reset)
     case commit(Commit)
     case progress(NeonTransactionVisibility)
-    case warning
+    case warning(code: String, message: String)
     case failure(Failure)
     case renewed(liveID: NeonWireID)
     case unsubscribed
@@ -232,9 +232,10 @@ enum NeonServerMessage: Decodable {
         case .progress:
             self = .progress(try container.decode(Visibility.self, forKey: .mvcc).validated())
         case .warning:
-            _ = try container.decode(String.self, forKey: .code)
-            _ = try container.decode(String.self, forKey: .message)
-            self = .warning
+            self = .warning(
+                code: try container.decode(String.self, forKey: .code),
+                message: try container.decode(String.self, forKey: .message)
+            )
         case .subscribeRejected:
             _ = try container.decode(NeonWireID.self, forKey: .requestId)
             self = .failure(try Failure(from: decoder))

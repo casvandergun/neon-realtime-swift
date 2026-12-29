@@ -141,6 +141,7 @@ struct RawLiveQuerySubscriptionTests {
         struct LoaderFailure: Error {}
         let retried: [any Error] = [
             URLError(.networkConnectionLost), URLError(.secureConnectionFailed), URLError(.cancelled),
+            NSError(domain: NSOSStatusErrorDomain, code: -9806),
             POSIXError(.ENOTCONN), NSError(domain: NSPOSIXErrorDomain, code: 53),
             NSError(domain: "kCFErrorDomainCFNetwork", code: 2), CancellationError(),
         ]
@@ -149,11 +150,26 @@ struct RawLiveQuerySubscriptionTests {
         }
         let permanent: [any Error] = [
             URLError(.badURL), URLError(.userAuthenticationRequired), LoaderFailure(),
+            URLError(.serverCertificateUntrusted), URLError(.clientCertificateRejected),
+            POSIXError(.EACCES), NSError(domain: NSOSStatusErrorDomain, code: -9807),
             NeonRealtimeSubscriptionError.queryFingerprintChanged, NeonRealtimeError.protocolViolation("Bad frame"),
         ]
         for error in permanent {
             #expect(RawLiveQuerySubscription.retryDelay(after: error, backoff: .seconds(1)) == nil, "\(error)")
         }
+    }
+
+    @Test
+    func socketErrorFromApplicationLoaderIsTerminal() async throws {
+        let subscription = RawLiveQuerySubscription(
+            loadQuery: { throw POSIXError(.ENOTCONN) },
+            subscribe: { _ in AsyncThrowingStream { $0.finish() } }
+        )
+        var updates = await subscription.updates().makeAsyncIterator()
+        #expect(try await updates.next() == .stateChanged(.connecting))
+        #expect(try await updates.next() == .stateChanged(.failed))
+        await #expect(throws: POSIXError(.ENOTCONN)) { _ = try await updates.next() }
+        await subscription.stop()
     }
 
     @Test

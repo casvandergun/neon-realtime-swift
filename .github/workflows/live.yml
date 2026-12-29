@@ -3,8 +3,6 @@ name: Live Neon tests
 on:
   push:
     branches: [ "main" ]
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
   # Only changes to the live tests themselves. Pull requests from forks get no
   # secrets, so they skip the tests.

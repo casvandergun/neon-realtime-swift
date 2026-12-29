@@ -135,6 +135,70 @@ struct RawLiveQuerySubscriptionTests {
         )
         #expect(delay == ([408, 429, 500, 503].contains(status) ? .seconds(1) : nil))
     }
+
+    @Test
+    func retriesTransportErrorsAndEndsOnPermanentOnes() {
+        struct LoaderFailure: Error {}
+        let retried: [any Error] = [
+            URLError(.networkConnectionLost), URLError(.secureConnectionFailed), URLError(.cancelled),
+            POSIXError(.ENOTCONN), NSError(domain: NSPOSIXErrorDomain, code: 53),
+            NSError(domain: "kCFErrorDomainCFNetwork", code: 2), CancellationError(),
+        ]
+        for error in retried {
+            #expect(RawLiveQuerySubscription.retryDelay(after: error, backoff: .seconds(1)) == .seconds(1), "\(error)")
+        }
+        let permanent: [any Error] = [
+            URLError(.badURL), URLError(.userAuthenticationRequired), LoaderFailure(),
+            NeonRealtimeSubscriptionError.queryFingerprintChanged, NeonRealtimeError.protocolViolation("Bad frame"),
+        ]
+        for error in permanent {
+            #expect(RawLiveQuerySubscription.retryDelay(after: error, backoff: .seconds(1)) == nil, "\(error)")
+        }
+    }
+
+    @Test
+    func reconnectsAfterASocketErrorAndReportsEachFailure() async throws {
+        let first = AsyncThrowingStream<NeonRealtimeEvent, Error>.makeStream()
+        let second = AsyncThrowingStream<NeonRealtimeEvent, Error>.makeStream()
+        let loads = OSAllocatedUnfairLock(initialState: 0)
+        let failures = OSAllocatedUnfairLock(initialState: [NeonRealtimeConnectionFailure]())
+        let subscription = RawLiveQuerySubscription(
+            loadQuery: {
+                let attempt = loads.withLock { count in
+                    count += 1
+                    return count
+                }
+                if attempt == 3 { throw NeonRealtimeSubscriptionError.sealHTTPStatus(403) }
+                return makeQuery(capability: "cap-\(attempt)")
+            },
+            subscribe: { query in query.capability == "cap-1" ? first.stream : second.stream },
+            onConnectionFailure: { failure in failures.withLock { $0.append(failure) } },
+            sleepBeforeRetry: { _ in }
+        )
+        let baseline = snapshot(xmax: 10)
+        let replacement = snapshot(xmax: 20)
+        var updates = await subscription.updates().makeAsyncIterator()
+        first.continuation.yield(.snapshot(baseline))
+        #expect(try await updates.next() == .stateChanged(.connecting))
+        #expect(try await updates.next() == .event(.snapshot(baseline)))
+        #expect(try await updates.next() == .stateChanged(.live))
+
+        first.continuation.finish(throwing: POSIXError(.ENOTCONN))
+        #expect(try await updates.next() == .stateChanged(.reconnecting))
+        second.continuation.yield(.snapshot(replacement))
+        #expect(try await updates.next() == .event(.snapshot(replacement)))
+        #expect(try await updates.next() == .stateChanged(.live))
+
+        second.continuation.finish(throwing: POSIXError(.ECONNABORTED))
+        #expect(try await updates.next() == .stateChanged(.reconnecting))
+        #expect(try await updates.next() == .stateChanged(.failed))
+        await #expect(throws: NeonRealtimeSubscriptionError.sealHTTPStatus(403)) {
+            _ = try await updates.next()
+        }
+        let reported = failures.withLock { $0 }
+        #expect(reported.map { ($0.error as? POSIXError)?.code } == [.ENOTCONN, .ECONNABORTED, nil])
+        #expect(reported.map(\.retryDelay) == [.seconds(1), .seconds(1), nil])
+    }
 }
 
 private func makeQuery(capability: String = "fixture", fingerprint: String = "query") -> SealedLiveQuery {

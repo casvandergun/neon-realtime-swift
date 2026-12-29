@@ -7,6 +7,7 @@ public struct RealtimeClient: Sendable {
     private let makeSocket: @Sendable (URL) -> any NeonWebSocket
     private let heartbeatIdle: Duration
     private let heartbeatTimeout: Duration
+    private var connectionFailureHandler: (@Sendable (NeonRealtimeConnectionFailure) -> Void)?
 
     public init(url: URL, session: URLSession = .shared) {
         self.init(url: url) { URLSessionNeonWebSocket(url: $0, session: session) }
@@ -24,6 +25,16 @@ public struct RealtimeClient: Sendable {
         self.makeSocket = makeSocket
     }
 
+    /// Returns a client whose logical subscriptions report every lost connection,
+    /// including those they retry. Use it for diagnostics.
+    public func onConnectionFailure(
+        _ handler: @escaping @Sendable (NeonRealtimeConnectionFailure) -> Void
+    ) -> RealtimeClient {
+        var client = self
+        client.connectionFailureHandler = handler
+        return client
+    }
+
     /// Creates a logical subscription. The loader supplies fresh capabilities for
     /// the same query on connection attempts and before expiry.
     public func subscription(
@@ -31,7 +42,7 @@ public struct RealtimeClient: Sendable {
     ) -> RawLiveQuerySubscription {
         RawLiveQuerySubscription(loadQuery: loadQuery, connect: { query, renewal in
             subscribe(to: query, renewWith: renewal)
-        })
+        }, onConnectionFailure: connectionFailureHandler)
     }
 
     /// Opens a connection for one sealed query and emits updates in application order.

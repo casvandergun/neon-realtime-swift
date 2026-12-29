@@ -58,7 +58,7 @@ curl --http1.1 -sSi -m 5 "https://<your-realtime-endpoint>" \
   -H "Sec-WebSocket-Protocol: neon.realtime.v4" | grep -i "^sec-websocket-protocol"
 ```
 
-It prints `sec-websocket-protocol: neon.realtime.v4` when the endpoint supports this release. Against an endpoint that selects another version, or none, the subscription fails with `NeonRealtimeError.unexpectedSubprotocol` and does not retry.
+It prints `sec-websocket-protocol: neon.realtime.v4` when the endpoint supports this release. Against an endpoint that selects another version, or none, the subscription fails with `NeonRealtimeError.unexpectedSubprotocol` and does not retry. If the endpoint refuses the handshake instead, the subscription keeps reconnecting and reports each attempt to `onConnectionFailure`.
 
 ### Single connection attempt
 

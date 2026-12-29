@@ -1,0 +1,53 @@
+name: Live Neon tests
+
+on:
+  push:
+    branches: [ "main" ]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  # Only changes to the live tests themselves. Pull requests from forks get no
+  # secrets, so they skip the tests.
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - ".github/workflows/live.yml"
+      - "LiveTests/**"
+      - "Tests/NeonRealtimeSwiftTests/LiveEndpointTests.swift"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-neon
+  cancel-in-progress: false
+
+jobs:
+  live:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      CONFIGURED: ${{ secrets.NEON_REALTIME_URL != '' || secrets.NEON_REALTIME_SECRET != '' || secrets.DATABASE_URL != '' }}
+    steps:
+    - name: Check for secrets
+      if: env.CONFIGURED != 'true'
+      run: echo "::warning::Live tests skipped. Add the NEON_REALTIME_URL, NEON_REALTIME_SECRET and DATABASE_URL secrets."
+    - uses: actions/checkout@v4
+      if: env.CONFIGURED == 'true'
+    - uses: actions/setup-node@v4
+      if: env.CONFIGURED == 'true'
+      with:
+        node-version: 22
+    - name: Install
+      if: env.CONFIGURED == 'true'
+      run: npm ci --ignore-scripts --prefix LiveTests
+    - name: Build
+      if: env.CONFIGURED == 'true'
+      run: swift build --build-tests
+    - name: Run live tests
+      if: env.CONFIGURED == 'true'
+      env:
+        NEON_REALTIME_URL: ${{ secrets.NEON_REALTIME_URL }}
+        NEON_REALTIME_SECRET: ${{ secrets.NEON_REALTIME_SECRET }}
+        DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      run: node LiveTests/run.mjs swift test --filter LiveEndpointTests

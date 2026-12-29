@@ -1,0 +1,10 @@
+{
+  "name": "neon-realtime-swift-live-tests",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20.19" },
+  "dependencies": {
+    "@neon/realtime": "0.3.1",
+    "pg": "8.23.1"
+  }
+}

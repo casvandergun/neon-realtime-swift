@@ -94,7 +94,14 @@ For SwiftData persistence and write confirmation, use the [NeonRealtimeSwiftData
 
 ## Testing
 
-`swift test` runs offline. To also check a real Neon endpoint, set `NEON_REALTIME_URL` and `NEON_REALTIME_SEAL_URL`. The seal URL must accept a POST without authentication and return a sealed query as JSON, so use a local or temporary endpoint.
+`swift test` runs offline. The live tests check loading, change delivery, write confirmation, reconnection and renewal against a real Neon branch. They create a `neon_realtime_swift_live_test` table and remove their rows afterwards, so use a branch with only test data. With Node 20.19 or later, set `NEON_REALTIME_URL`, `NEON_REALTIME_SECRET` and `DATABASE_URL`, then run:
+
+```sh
+npm ci --prefix LiveTests
+node LiveTests/run.mjs swift test --filter LiveEndpointTests
+```
+
+GitHub Actions runs them on `main`, every night and on demand, using repository secrets with the same names. Without the secrets, the workflow skips the tests and shows a warning.
 
 ## License
 

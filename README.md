@@ -92,6 +92,10 @@ The client sends a heartbeat after 20 seconds without a server frame and closes 
 
 For SwiftData persistence and write confirmation, use the [NeonRealtimeSwiftDataCollection adapter](https://github.com/casvandergun/swift-data-collection).
 
+## Testing
+
+`swift test` runs offline. To also check a real Neon endpoint, set `NEON_REALTIME_URL` and `NEON_REALTIME_SEAL_URL`. The seal URL must accept a POST without authentication and return a sealed query as JSON, so use a local or temporary endpoint.
+
 ## License
 
 [Apache 2.0](LICENSE).

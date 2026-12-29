@@ -14,7 +14,8 @@ struct NeonWireID: Decodable, Equatable, Sendable {
     }
 }
 
-private struct WireRowKey: Decodable {
+/// A 32-byte digest in lowercase hex, which names a row or a segment.
+private struct WireDigest: Decodable {
     let value: String
 
     init(from decoder: any Decoder) throws {
@@ -22,9 +23,16 @@ private struct WireRowKey: Decodable {
         let text = try container.decode(String.self)
         guard text.utf8.count == 64,
               text.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
-            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid row key")
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid digest")
         }
         value = text
+    }
+}
+
+private extension KeyedDecodingContainer {
+    /// These fields are optional but never null.
+    func decodeDigestIfPresent(forKey key: Key) throws -> String? {
+        contains(key) ? try decode(WireDigest.self, forKey: key).value : nil
     }
 }
 
@@ -33,11 +41,12 @@ enum NeonServerMessage: Decodable {
     case ping(String)
     case pong
     case subscribed(Admission)
-    case baselineStart(BaselineVersion, NeonTransactionVisibility)
-    case baselineBatch(BaselineVersion, index: UInt32, rows: [NeonRow])
+    case baselineStart(BaselineVersion, Scope, NeonTransactionVisibility)
+    case baselineBatch(BaselineVersion, index: UInt32, rows: [SegmentedRow])
     case baselineEnd(BaselineVersion, batchCount: UInt32)
     case open(String)
     case results(Results)
+    case segmentsPending(SegmentsPending)
     case reset(Reset)
     case commit(Commit)
     case progress(NeonTransactionVisibility)
@@ -71,18 +80,96 @@ enum NeonServerMessage: Decodable {
         let baselineSyncAttempt: NeonWireID
     }
 
-    struct Results: Decodable {
-        struct Target: Decodable {
-            let liveId: NeonWireID
-            let epoch: NeonWireID
-            let sequence: NeonWireID
+    /// What a baseline replaces: the whole result, or the segments a round names.
+    enum Scope: Decodable {
+        case all
+        case selected(Selection)
+
+        struct Selection: Decodable {
+            struct Covered: Decodable {
+                let fromSequence: NeonWireID
+                let throughSequence: NeonWireID
+            }
+
+            let selectors: [Selector]
+            let covered: Covered
+            let ordered: Bool?
         }
 
+        enum Selector: Decodable {
+            case tag(String)
+            case row(String)
+
+            private enum CodingKeys: String, CodingKey {
+                case segmentTag, rowKey
+            }
+
+            init(from decoder: any Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                switch container.allKeys {
+                case [.segmentTag]:
+                    self = .tag(try container.decode(WireDigest.self, forKey: .segmentTag).value)
+                case [.rowKey]:
+                    self = .row(try container.decode(WireDigest.self, forKey: .rowKey).value)
+                default:
+                    throw DecodingError.dataCorrupted(.init(
+                        codingPath: decoder.codingPath, debugDescription: "Invalid segment selector"
+                    ))
+                }
+            }
+        }
+
+        private enum Kind: String, Decodable {
+            case all, selected
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case kind, selectors, covered, ordered
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            switch try container.decode(Kind.self, forKey: .kind) {
+            case .all:
+                // Installing a mislabeled round as a full baseline would drop rows.
+                guard container.allKeys == [.kind] else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .kind, in: container, debugDescription: "Full baseline with a selection"
+                    )
+                }
+                self = .all
+            case .selected:
+                let selection = try Selection(from: decoder)
+                guard !selection.selectors.isEmpty,
+                      selection.ordered == true || !container.contains(.ordered) else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .selectors, in: container, debugDescription: "Invalid selected scope"
+                    )
+                }
+                self = .selected(selection)
+            }
+        }
+    }
+
+    struct ChangeTarget: Decodable {
+        let liveId: NeonWireID
+        let epoch: NeonWireID
+        let sequence: NeonWireID
+    }
+
+    struct Results: Decodable {
         let publicationId: String
         let index: UInt32
         let txids: [NeonWireID]
-        let targets: [Target]
+        let targets: [ChangeTarget]
         let changes: [WireChange]
+    }
+
+    struct SegmentsPending: Decodable {
+        let publicationId: String
+        let index: UInt32
+        let txids: [NeonWireID]
+        let targets: [ChangeTarget]
     }
 
     struct Reset: Decodable {
@@ -137,32 +224,48 @@ enum NeonServerMessage: Decodable {
     }
 
     private struct WireRow: Decodable {
-        let rowKey: WireRowKey
-        let values: [NeonCell]
+        let value: SegmentedRow
 
-        var value: NeonRow { NeonRow(rowID: rowKey.value, values: values) }
+        private enum CodingKeys: String, CodingKey {
+            case rowKey, values, segmentTag, afterRowKey
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            value = SegmentedRow(
+                row: NeonRow(
+                    rowID: try container.decode(WireDigest.self, forKey: .rowKey).value,
+                    values: try container.decode([NeonCell].self, forKey: .values)
+                ),
+                segmentTag: try container.decodeDigestIfPresent(forKey: .segmentTag),
+                afterRowID: try container.decodeDigestIfPresent(forKey: .afterRowKey)
+            )
+        }
     }
 
     struct WireChange: Decodable {
-        let value: NeonChange
+        let value: SegmentedChange
 
         private enum Operation: String, Decodable {
             case upsert, remove, move
         }
 
         private enum CodingKeys: String, CodingKey {
-            case op, rowKey, values, afterRowKey
+            case op, rowKey, values, segmentTag, afterRowKey
         }
 
         init(from decoder: any Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
-            let key = try container.decode(WireRowKey.self, forKey: .rowKey).value
+            let key = try container.decode(WireDigest.self, forKey: .rowKey).value
             switch try container.decode(Operation.self, forKey: .op) {
             case .upsert:
                 let values = try container.decode([NeonCell].self, forKey: .values)
-                value = .upsert(NeonRow(rowID: key, values: values))
+                value = SegmentedChange(
+                    change: .upsert(NeonRow(rowID: key, values: values)),
+                    segmentTag: try container.decodeDigestIfPresent(forKey: .segmentTag)
+                )
             case .remove:
-                value = .remove(rowID: key)
+                value = SegmentedChange(change: .remove(rowID: key))
             case .move:
                 guard container.contains(.afterRowKey) else {
                     throw DecodingError.keyNotFound(
@@ -170,8 +273,8 @@ enum NeonServerMessage: Decodable {
                         .init(codingPath: decoder.codingPath, debugDescription: "Missing move predecessor")
                     )
                 }
-                let predecessor = try container.decodeIfPresent(WireRowKey.self, forKey: .afterRowKey)
-                value = .move(rowID: key, afterRowID: predecessor?.value)
+                let predecessor = try container.decodeIfPresent(WireDigest.self, forKey: .afterRowKey)
+                value = SegmentedChange(change: .move(rowID: key, afterRowID: predecessor?.value))
             }
         }
     }
@@ -182,6 +285,7 @@ enum NeonServerMessage: Decodable {
         case baselineBatch = "baseline_sync_batch"
         case baselineEnd = "baseline_sync_end"
         case results = "keyed_results"
+        case segmentsPending = "segments_pending"
         case reset = "reset_required"
         case warning = "client_warning"
         case subscribeRejected = "subscribe_rejected"
@@ -190,7 +294,7 @@ enum NeonServerMessage: Decodable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case type, token, publicationId, mvcc, index, rows, batchCount, requestId, liveId, code, message
+        case type, token, publicationId, scope, mvcc, index, rows, batchCount, requestId, liveId, code, message
     }
 
     init(from decoder: any Decoder) throws {
@@ -208,6 +312,7 @@ enum NeonServerMessage: Decodable {
         case .baselineStart:
             self = .baselineStart(
                 try BaselineVersion(from: decoder),
+                try container.decode(Scope.self, forKey: .scope),
                 try container.decode(Visibility.self, forKey: .mvcc).validated()
             )
         case .baselineBatch:
@@ -225,6 +330,8 @@ enum NeonServerMessage: Decodable {
             self = .open(try container.decode(String.self, forKey: .publicationId))
         case .results:
             self = .results(try Results(from: decoder))
+        case .segmentsPending:
+            self = .segmentsPending(try SegmentsPending(from: decoder))
         case .reset:
             self = .reset(try Reset(from: decoder))
         case .commit:

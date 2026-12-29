@@ -2,8 +2,10 @@ struct NeonSubscriptionState {
     private struct Baseline {
         let version: NeonServerMessage.BaselineVersion
         let visibility: NeonTransactionVisibility
+        /// Nil for an epoch's first baseline, which replaces the whole result.
+        let round: SegmentRound?
         var nextBatch: UInt64 = 0
-        var rows: [NeonRow] = []
+        var rows: [SegmentedRow] = []
         var keys: Set<String> = []
     }
 
@@ -11,7 +13,8 @@ struct NeonSubscriptionState {
         let id: String
         var nextBody: UInt64 = 0
         var transactionIDs: [NeonWireID]?
-        var changes: [NeonChange] = []
+        var changes: [SegmentedChange] = []
+        var isHole = false
         var reset: NeonServerMessage.Reset.Target?
     }
 
@@ -23,7 +26,12 @@ struct NeonSubscriptionState {
     private var columns: [NeonColumn] = []
     private var latestBaselineAttempt: UInt64 = 0
     private var baseline: Baseline?
-    private var backlog: [NeonChangeBatch] = []
+    /// Committed ticks the consumer has not seen. After a snapshot it is empty or
+    /// starts with the first hole.
+    private var backlog: [BufferedTick] = []
+    private var membership = SegmentMembership()
+    /// Set by the first round. It holds for the subscription, across resets.
+    private var isOrdered: Bool?
     private var publication: Publication?
     private var hasSnapshot = false
 
@@ -31,14 +39,15 @@ struct NeonSubscriptionState {
         switch message {
         case .subscribed(let admission):
             try admit(admission)
-        case .baselineStart(let version, let visibility):
+        case .baselineStart(let version, let scope, let visibility):
             try requireOutsidePublication()
             guard try isCurrent(version) else { return [] }
-            guard !hasSnapshot, version.baselineSyncAttempt.value > latestBaselineAttempt else {
+            guard version.baselineSyncAttempt.value > latestBaselineAttempt else {
                 throw NeonRealtimeError.protocolViolation("Unexpected baseline start")
             }
+            let round = try round(for: scope, visibility: visibility)
             latestBaselineAttempt = version.baselineSyncAttempt.value
-            baseline = Baseline(version: version, visibility: visibility)
+            baseline = Baseline(version: version, visibility: visibility, round: round)
         case .baselineBatch(let version, let index, let rows):
             try requireOutsidePublication()
             guard try isCurrent(version) else { return [] }
@@ -46,9 +55,12 @@ struct NeonSubscriptionState {
                 throw NeonRealtimeError.protocolViolation("Unexpected baseline batch")
             }
             for row in rows {
-                try validate(row)
-                guard baseline?.keys.insert(row.rowID).inserted == true else {
+                try validate(row.row)
+                guard baseline?.keys.insert(row.row.rowID).inserted == true else {
                     throw NeonRealtimeError.protocolViolation("Duplicate baseline row ID")
+                }
+                if let round = baseline?.round, !round.includes(row.row.rowID, tag: row.segmentTag) {
+                    throw NeonRealtimeError.protocolViolation("Refreshed row is outside its scope")
                 }
             }
             baseline?.rows.append(contentsOf: rows)
@@ -61,15 +73,19 @@ struct NeonSubscriptionState {
                 throw NeonRealtimeError.protocolViolation("Unexpected baseline end")
             }
             self.baseline = nil
+            if let round = baseline.round {
+                return try install(round, rows: baseline.rows)
+            }
             hasSnapshot = true
-            // Publications received during baseline sync are newer than that baseline.
+            membership = SegmentMembership(baseline.rows)
+            // Publications received during baseline sync are newer than that
+            // baseline. Those from the first hole on wait for a round.
             let snapshot = NeonSnapshot(
                 columns: columns,
-                rows: baseline.rows,
+                rows: baseline.rows.map(\.row),
                 visibility: baseline.visibility,
-                bufferedBatches: backlog
+                bufferedBatches: releaseTicks().map(\.batch)
             )
-            backlog.removeAll()
             return [.snapshot(snapshot)]
         case .open(let id):
             guard publication == nil, !id.isEmpty, id.utf8.count <= 64 else {
@@ -78,13 +94,24 @@ struct NeonSubscriptionState {
             publication = Publication(id: id)
         case .results(let results):
             try stage(results)
+        case .segmentsPending(let pending):
+            try stage(pending)
         case .reset(let reset):
             try stage(reset)
         case .commit(let commit):
             return try finish(commit)
         case .progress(let visibility):
             try requireOutsidePublication()
-            return hasSnapshot ? [.progress(visibility)] : []
+            guard hasSnapshot else { return [] }
+            guard backlog.isEmpty else {
+                // It can cover transactions whose rows are still being refreshed.
+                let last = backlog.count - 1
+                if backlog[last].heldVisibility.last != visibility {
+                    backlog[last].heldVisibility.append(visibility)
+                }
+                return []
+            }
+            return [.progress(visibility)]
         case .failure(let failure):
             try validate(failure)
             throw failure.error
@@ -122,6 +149,82 @@ struct NeonSubscriptionState {
         return version.epoch.value == epoch && version.baselineSyncAttempt.value >= latestBaselineAttempt
     }
 
+    /// Validates a baseline's scope. An epoch starts with a full baseline, and
+    /// only rounds follow it.
+    private mutating func round(
+        for scope: NeonServerMessage.Scope,
+        visibility: NeonTransactionVisibility
+    ) throws -> SegmentRound? {
+        guard case .selected(let selection) = scope else {
+            guard !hasSnapshot else {
+                throw NeonRealtimeError.protocolViolation("Unexpected baseline start")
+            }
+            return nil
+        }
+        guard hasSnapshot else {
+            throw NeonRealtimeError.protocolViolation("Partial refresh before the first baseline")
+        }
+        var tags = Set<String>()
+        var rowIDs = Set<String>()
+        for selector in selection.selectors {
+            switch selector {
+            case .tag(let tag): tags.insert(tag)
+            case .row(let rowID): rowIDs.insert(rowID)
+            }
+        }
+        let round = SegmentRound(
+            tags: tags,
+            rowIDs: rowIDs,
+            fromSequence: selection.covered.fromSequence.value,
+            throughSequence: selection.covered.throughSequence.value,
+            isOrdered: selection.ordered == true,
+            visibility: visibility
+        )
+        guard let first = backlog.first, let last = backlog.last,
+              round.fromSequence == first.sequence,
+              (first.sequence...last.sequence).contains(round.throughSequence) else {
+            throw NeonRealtimeError.protocolViolation("Invalid partial refresh range")
+        }
+        if let current = baseline?.round, current != round {
+            throw NeonRealtimeError.protocolViolation("Retry changed its partial refresh")
+        }
+        guard isOrdered == nil || isOrdered == round.isOrdered else {
+            throw NeonRealtimeError.protocolViolation("Partial refresh changed the result's ordering")
+        }
+        isOrdered = round.isOrdered
+        return round
+    }
+
+    /// Publishes a finished round with the ticks it covers as one batch, then the
+    /// later ticks up to the next hole, then the visibility they were holding.
+    private mutating func install(_ round: SegmentRound, rows: [SegmentedRow]) throws -> [NeonRealtimeEvent] {
+        let coveredCount = Int(round.throughSequence - round.fromSequence) + 1
+        let covered = backlog.prefix(coveredCount)
+        let changes = try round.merge(rows, covering: covered, into: membership)
+        try validateMoveOrder(changes.map(\.change))
+        let batch = NeonChangeBatch(
+            changes: changes.map(\.change),
+            transactionIDs: covered.flatMap(\.transactionIDs),
+            lsn: covered.last?.lsn ?? ""
+        )
+        let heldVisibility = covered.flatMap(\.heldVisibility)
+        membership.apply(changes)
+        backlog.removeFirst(coveredCount)
+        let later = releaseTicks()
+        return [.changes(batch)] + later.map { .changes($0.batch) }
+            + ([round.visibility] + heldVisibility + later.flatMap(\.heldVisibility)).map { .progress($0) }
+    }
+
+    /// Takes the buffered ticks before the first hole and records their rows.
+    private mutating func releaseTicks() -> [BufferedTick] {
+        let ticks = Array(backlog.prefix { !$0.isHole })
+        backlog.removeFirst(ticks.count)
+        for tick in ticks {
+            membership.apply(tick.changes)
+        }
+        return ticks
+    }
+
     private func requireOutsidePublication() throws {
         guard publication == nil else {
             throw NeonRealtimeError.protocolViolation("Publication interrupted before commit")
@@ -138,18 +241,33 @@ struct NeonSubscriptionState {
     private mutating func stage(_ results: NeonServerMessage.Results) throws {
         try advanceBody(id: results.publicationId, index: results.index)
         guard !results.targets.isEmpty else { return }
-        guard results.targets.count == 1, let target = results.targets.first,
-              target.liveId == liveID, target.epoch.value == epoch,
-              target.sequence.value == nextSequence, publication?.reset == nil,
-              publication?.transactionIDs == nil || publication?.transactionIDs == results.txids else {
-            throw NeonRealtimeError.protocolViolation("Invalid publication change target")
-        }
+        try stage(results.targets, transactionIDs: results.txids)
         let changes = results.changes.map(\.value)
-        for case .upsert(let row) in changes {
+        for case .upsert(let row) in changes.lazy.map(\.change) {
             try validate(row)
         }
-        publication?.transactionIDs = results.txids
         publication?.changes.append(contentsOf: changes)
+    }
+
+    private mutating func stage(_ pending: NeonServerMessage.SegmentsPending) throws {
+        try advanceBody(id: pending.publicationId, index: pending.index)
+        guard !pending.targets.isEmpty else { return }
+        try stage(pending.targets, transactionIDs: pending.txids)
+        publication?.isHole = true
+    }
+
+    /// Every body of a publication carries the same sequence and transactions.
+    private mutating func stage(
+        _ targets: [NeonServerMessage.ChangeTarget],
+        transactionIDs: [NeonWireID]
+    ) throws {
+        guard targets.count == 1, let target = targets.first,
+              target.liveId == liveID, target.epoch.value == epoch,
+              target.sequence.value == nextSequence, publication?.reset == nil,
+              publication?.transactionIDs == nil || publication?.transactionIDs == transactionIDs else {
+            throw NeonRealtimeError.protocolViolation("Invalid publication change target")
+        }
+        publication?.transactionIDs = transactionIDs
     }
 
     private mutating func stage(_ reset: NeonServerMessage.Reset) throws {
@@ -181,18 +299,18 @@ struct NeonSubscriptionState {
         guard let transactionIDs = publication.transactionIDs, let sequence = nextSequence else {
             return []
         }
-        try validateMoveOrder(publication.changes)
+        try validateMoveOrder(publication.changes.map(\.change))
         nextSequence = sequence == UInt64.max ? nil : sequence + 1
-        let batch = NeonChangeBatch(
+        backlog.append(BufferedTick(
+            sequence: sequence,
             changes: publication.changes,
             transactionIDs: transactionIDs.map { String($0.value) },
-            lsn: commit.frontier.lsn
-        )
-        if hasSnapshot {
-            return [.changes(batch)]
-        }
-        backlog.append(batch)
-        return []
+            lsn: commit.frontier.lsn,
+            isHole: publication.isHole
+        ))
+        // A hole, and every tick after one, waits for a round.
+        guard hasSnapshot else { return [] }
+        return releaseTicks().map { .changes($0.batch) }
     }
 
     private func validate(_ row: NeonRow) throws {
